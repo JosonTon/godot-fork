@@ -80,6 +80,11 @@ public:
 		uint32_t uniform_total_size = 0;
 		String uniforms;
 		String stage_globals[STAGE_MAX];
+		// Forward+ texel material capture can re-evaluate interpolants at a
+		// canonical surface point without changing raster geometry.
+		String texel_anchor_init;
+		String texel_anchor_shift;
+		bool texel_anchor_uses_fragment_space_inputs = false;
 
 		HashMap<String, String> code;
 
@@ -107,6 +112,7 @@ public:
 		uint32_t base_varying_index = 0;
 		bool apply_luminance_multiplier = false;
 		bool check_multiview_samplers = false;
+		bool texel_material_anchor_aliases = false;
 	};
 
 private:

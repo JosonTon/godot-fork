@@ -889,15 +889,30 @@ layout(location = 1) in vec3 normal_interp;
 #endif
 
 #if defined(COLOR_USED)
+#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)
+layout(location = 2) in vec4 color_interp_raw;
+vec4 color_interp;
+#else
 layout(location = 2) in vec4 color_interp;
+#endif
 #endif
 
 #ifdef UV_USED
+#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)
+layout(location = 3) in vec2 uv_interp_raw;
+vec2 uv_interp;
+#else
 layout(location = 3) in vec2 uv_interp;
+#endif
 #endif
 
 #if defined(UV2_USED) || defined(USE_LIGHTMAP)
+#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)
+layout(location = 4) in vec2 uv2_interp_raw;
+vec2 uv2_interp;
+#else
 layout(location = 4) in vec2 uv2_interp;
+#endif
 #endif
 
 #ifdef TANGENT_USED
@@ -1221,11 +1236,38 @@ vec2 texel_octahedral_encode(vec3 p_normal) {
 	}
 	return encoded * 0.5 + 0.5;
 }
+
+int texel_anchor_chart_axis(vec3 p_normal) {
+	vec3 n = abs(p_normal);
+	return n.x >= n.y && n.x >= n.z ? 0 : (n.y >= n.z ? 1 : 2);
+}
+
+vec3 texel_anchor_stored_base_normal(vec3 p_normal) {
+	vec2 encoded = floor(texel_octahedral_encode(p_normal) * 255.0 + vec2(0.5)) / 255.0 * 2.0 - 1.0;
+	vec3 normal = vec3(encoded, 1.0 - abs(encoded.x) - abs(encoded.y));
+	if (normal.z < 0.0) {
+		vec2 sign_not_zero = vec2(normal.x >= 0.0 ? 1.0 : -1.0, normal.y >= 0.0 ? 1.0 : -1.0);
+		normal.xy = (vec2(1.0) - abs(normal.yx)) * sign_not_zero;
+	}
+	return normalize(normal);
+}
 #endif
 #endif // MODE_RENDER_NORMAL_ROUGHNESS
 
 void fragment_shader(in SceneData scene_data) {
 	uint instance_index = instance_index_interp;
+#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)
+#ifdef UV_USED
+	uv_interp = uv_interp_raw;
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+	uv2_interp = uv2_interp_raw;
+#endif
+#ifdef COLOR_USED
+	color_interp = color_interp_raw;
+#endif
+#CODE : TEXEL_ANCHOR_INIT
+#endif
 
 #ifdef PREMUL_ALPHA_USED
 	float premul_alpha = 1.0;
@@ -1374,6 +1416,73 @@ void fragment_shader(in SceneData scene_data) {
 #endif
 #endif
 
+	// Evaluate eligible opaque material inputs at a canonical world cell.
+	// Perspective-correct varyings become affine after multiplication by 1/w.
+	// Geometry, alpha/discard eligibility, and radial output retain the raster hit.
+#ifdef MODE_RENDER_TEXEL_GBUFFER
+	bool texel_material_anchored = false;
+#ifdef TEXEL_MATERIAL_ANCHOR_ELIGIBLE
+	float texel_anchor_w = gl_FragCoord.w;
+	vec3 texel_anchor_world = (inv_view_matrix * vec4(vertex_interp, 1.0)).xyz;
+	vec3 texel_anchor_normal = normalize(mat3(inv_view_matrix) * texel_base_surface_normal_highp);
+	vec3 texel_anchor_abs_normal = abs(texel_anchor_normal);
+	int texel_anchor_k = texel_anchor_abs_normal.x >= texel_anchor_abs_normal.y && texel_anchor_abs_normal.x >= texel_anchor_abs_normal.z ? 0 : (texel_anchor_abs_normal.y >= texel_anchor_abs_normal.z ? 1 : 2);
+	int texel_anchor_i = (texel_anchor_k + 1) % 3;
+	int texel_anchor_j = (texel_anchor_k + 2) % 3;
+	// RGBA8 base-normal storage can change the dominant axis around a tie.
+	// Such a texel must keep raw colour rather than bake into a chart that the
+	// downstream normal decoder cannot identify (no chart metadata attachment).
+	bool texel_anchor_chart_preserved = texel_anchor_k == texel_anchor_chart_axis(texel_anchor_stored_base_normal(texel_anchor_normal));
+	float texel_anchor_spacing = max(implementation_data.texel_material_anchor_spacing, 0.015625);
+	vec2 texel_anchor_chart = vec2(texel_anchor_world[texel_anchor_i], texel_anchor_world[texel_anchor_j]);
+	vec2 texel_anchor_target = floor(texel_anchor_chart / texel_anchor_spacing + vec2(0.5)) * texel_anchor_spacing;
+	vec2 texel_anchor_numerator = texel_anchor_chart * texel_anchor_w;
+	float texel_anchor_w_dx = dFdx(texel_anchor_w);
+	float texel_anchor_w_dy = dFdy(texel_anchor_w);
+	vec2 texel_anchor_dx = dFdx(texel_anchor_numerator) - texel_anchor_target * texel_anchor_w_dx;
+	vec2 texel_anchor_dy = dFdy(texel_anchor_numerator) - texel_anchor_target * texel_anchor_w_dy;
+	vec2 texel_anchor_rhs = (texel_anchor_target - texel_anchor_chart) * texel_anchor_w;
+	float texel_anchor_det = texel_anchor_dx.x * texel_anchor_dy.y - texel_anchor_dx.y * texel_anchor_dy.x;
+	vec2 texel_anchor_delta = vec2(0.0);
+	if (abs(texel_anchor_det) > 1e-20) {
+		texel_anchor_delta = vec2(texel_anchor_rhs.x * texel_anchor_dy.y - texel_anchor_rhs.y * texel_anchor_dy.x, texel_anchor_dx.x * texel_anchor_rhs.y - texel_anchor_dx.y * texel_anchor_rhs.x) / texel_anchor_det;
+	}
+	float texel_anchor_target_w = texel_anchor_w + dot(vec2(texel_anchor_w_dx, texel_anchor_w_dy), texel_anchor_delta);
+	texel_material_anchored = implementation_data.texel_material_anchor_spacing > 0.0 && texel_anchor_chart_preserved && abs(texel_anchor_det) > 1e-20 &&
+			texel_anchor_target_w > 1e-8 && !any(isnan(texel_anchor_delta)) && !any(isinf(texel_anchor_delta)) &&
+			all(lessThanEqual(abs(texel_anchor_delta), vec2(64.0))) && all(lessThan(abs(texel_anchor_chart / texel_anchor_spacing), vec2(1048576.0)));
+	// Keep derivative evaluation outside non-uniform control flow, including
+	// degenerate fragments. A rejected reconstruction uses the original inputs.
+	if (!texel_material_anchored) {
+		texel_anchor_delta = vec2(0.0);
+		texel_anchor_target_w = texel_anchor_w;
+	}
+#define TEXEL_ANCHOR_VALUE(value) (((value) * texel_anchor_w + dFdx((value) * texel_anchor_w) * texel_anchor_delta.x + dFdy((value) * texel_anchor_w) * texel_anchor_delta.y) / texel_anchor_target_w)
+#ifdef UV_USED
+	uv_interp = TEXEL_ANCHOR_VALUE(uv_interp_raw);
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+	uv2_interp = TEXEL_ANCHOR_VALUE(uv2_interp_raw);
+#endif
+#ifdef COLOR_USED
+	color_interp = TEXEL_ANCHOR_VALUE(color_interp_raw);
+#endif
+#CODE : TEXEL_ANCHOR_SHIFT
+#undef TEXEL_ANCHOR_VALUE
+	if (!texel_material_anchored) {
+#ifdef UV_USED
+		uv_interp = uv_interp_raw;
+#endif
+#if defined(UV2_USED) || defined(USE_LIGHTMAP)
+		uv2_interp = uv2_interp_raw;
+#endif
+#ifdef COLOR_USED
+		color_interp = color_interp_raw;
+#endif
+#CODE : TEXEL_ANCHOR_INIT
+	}
+#endif
+#endif
 	{
 #CODE : FRAGMENT
 	}
@@ -3056,6 +3165,11 @@ void fragment_shader(in SceneData scene_data) {
 			texel_octahedral_encode(texel_world_shading_normal),
 			texel_octahedral_encode(texel_world_base_surface_normal));
 
+	// Point capture uses alpha as validity plus a canonical-colour marker, never
+	// as opacity. Runtime encoding changes invalidate every cached probe slot.
+	if (implementation_data.texel_material_anchor_spacing > 0.0) {
+		texel_albedo_output_buffer.a = alpha > 0.0 ? (texel_material_anchored ? 128.0 / 255.0 : 1.0) : 0.0;
+	}
 	texel_radial_depth_output_buffer = max(abs(vertex.x), max(abs(vertex.y), abs(vertex.z)));
 	texel_object_id_output_buffer = floatBitsToUint(instances.data[instance_index].compressed_aabb_position_pad.w);
 #endif

@@ -721,13 +721,44 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 				}
 
 				vcode += ";\n";
-				// GLSL ES 3.0 does not allow layout qualifiers for varyings
+				// GLSL ES 3.0 does not allow layout qualifiers for varyings.
+				String location;
 				if (!RS::get_singleton()->is_low_end()) {
-					r_gen_code.stage_globals[STAGE_VERTEX] += "layout(location=" + itos(index) + ") ";
-					r_gen_code.stage_globals[STAGE_FRAGMENT] += "layout(location=" + itos(index) + ") ";
+					location = "layout(location=" + itos(index) + ") ";
 				}
-				r_gen_code.stage_globals[STAGE_VERTEX] += interp_mode + "out " + vcode;
-				r_gen_code.stage_globals[STAGE_FRAGMENT] += interp_mode + "in " + vcode;
+				r_gen_code.stage_globals[STAGE_VERTEX] += location + interp_mode + "out " + vcode;
+				if (p_default_actions.texel_material_anchor_aliases) {
+					const String name = _mkid(varying_name);
+					// This prefix cannot collide with a user identifier: _mkid()
+					// gives every user varying the separate m_ namespace.
+					const String raw_name = "texel_anchor_raw_" + name;
+					String declaration = _prestr(varying.precision, ShaderLanguage::is_float_type(varying.type)) + _typestr(varying.type) + " " + raw_name;
+					if (varying.array_size > 0) {
+						declaration += "[" + itos(varying.array_size) + "]";
+					}
+					declaration += ";\n";
+					r_gen_code.stage_globals[STAGE_FRAGMENT] += "#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)\n";
+					r_gen_code.stage_globals[STAGE_FRAGMENT] += location + interp_mode + "in " + declaration;
+					// Global writable aliases also serve fragment helper functions;
+					// local shadow variables in fragment() would not reach helpers.
+					r_gen_code.stage_globals[STAGE_FRAGMENT] += vcode;
+					r_gen_code.stage_globals[STAGE_FRAGMENT] += "#else\n" + location + interp_mode + "in " + vcode + "#endif\n";
+					const int array_elements = MAX(1, varying.array_size);
+					const bool shift = varying.interpolation != SL::INTERPOLATION_FLAT && varying.type >= SL::TYPE_FLOAT && varying.type <= SL::TYPE_MAT4;
+					const int columns = varying.type >= SL::TYPE_MAT2 && varying.type <= SL::TYPE_MAT4 ? int(varying.type) - int(SL::TYPE_MAT2) + 2 : 1;
+					for (int element = 0; element < array_elements; element++) {
+						const String element_suffix = varying.array_size > 0 ? "[" + itos(element) + "]" : "";
+						r_gen_code.texel_anchor_init += name + element_suffix + " = " + raw_name + element_suffix + ";\n";
+						if (shift) {
+							for (int column = 0; column < columns; column++) {
+								const String suffix = element_suffix + (columns > 1 ? "[" + itos(column) + "]" : "");
+								r_gen_code.texel_anchor_shift += name + suffix + " = TEXEL_ANCHOR_VALUE(" + raw_name + suffix + ");\n";
+							}
+						}
+					}
+				} else {
+					r_gen_code.stage_globals[STAGE_FRAGMENT] += location + interp_mode + "in " + vcode;
+				}
 
 				index += inc;
 			}
@@ -895,6 +926,13 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 		case SL::Node::NODE_TYPE_VARIABLE: {
 			SL::VariableNode *vnode = (SL::VariableNode *)p_node;
 			bool use_fragment_varying = false;
+			if (p_default_actions.texel_material_anchor_aliases && !vnode->is_local &&
+					!(p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) &&
+					(vnode->name == "VERTEX" || vnode->name == "NORMAL" || vnode->name == "TANGENT" || vnode->name == "BINORMAL")) {
+				// These builtins are view-space in fragment material code. A world
+				// anchor does not make their raw values independent of probe view.
+				r_gen_code.texel_anchor_uses_fragment_space_inputs = true;
+			}
 
 			if (!vnode->is_local && !(p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX)) {
 				if (p_assigning) {
@@ -1025,6 +1063,11 @@ String ShaderCompiler::_dump_node_code(const SL::Node *p_node, int p_level, Gene
 		case SL::Node::NODE_TYPE_ARRAY: {
 			SL::ArrayNode *anode = (SL::ArrayNode *)p_node;
 			bool use_fragment_varying = false;
+			if (p_default_actions.texel_material_anchor_aliases && !anode->is_local &&
+					!(p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX) &&
+					(anode->name == "VERTEX" || anode->name == "NORMAL" || anode->name == "TANGENT" || anode->name == "BINORMAL")) {
+				r_gen_code.texel_anchor_uses_fragment_space_inputs = true;
+			}
 
 			if (!anode->is_local && !(p_actions.entry_point_stages.has(current_func_name) && p_actions.entry_point_stages[current_func_name] == STAGE_VERTEX)) {
 				if (anode->assign_expression != nullptr && shader->varyings.has(anode->name)) {
@@ -1634,6 +1677,9 @@ Error ShaderCompiler::compile(RSE::ShaderMode p_mode, const String &p_code, Iden
 
 	r_gen_code.defines.clear();
 	r_gen_code.code.clear();
+	r_gen_code.texel_anchor_init = String();
+	r_gen_code.texel_anchor_shift = String();
+	r_gen_code.texel_anchor_uses_fragment_space_inputs = false;
 	for (int i = 0; i < STAGE_MAX; i++) {
 		r_gen_code.stage_globals[i] = String();
 	}

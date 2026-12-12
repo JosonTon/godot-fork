@@ -747,6 +747,10 @@ uint32_t RenderForwardClustered::_setup_environment(const RenderDataRD *p_render
 	// now do implementation UBO
 
 	scene_state.ubo.cluster_shift = Math::get_shift_from_power_of_2(p_render_data->cluster_size);
+	const bool material_anchor = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/experimental_point_splat_enabled")) &&
+			bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_enabled")) &&
+			bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_material_anchor"));
+	scene_state.ubo.texel_material_anchor_spacing = material_anchor ? CLAMP(float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_spacing")), 0.015625f, 2.0f) : 0.0f;
 	scene_state.ubo.max_cluster_element_count_div_32 = p_render_data->cluster_max_elements / 32;
 	{
 		uint32_t cluster_screen_width = Math::division_round_up((uint32_t)p_screen_size.width, p_render_data->cluster_size);
@@ -952,7 +956,7 @@ _FORCE_INLINE_ static uint32_t _indices_to_primitives(RSE::PrimitiveType p_primi
 	static const uint32_t subtractor[RSE::PRIMITIVE_MAX] = { 0, 0, 1, 0, 2 };
 	return (p_indices - subtractor[p_primitive]) / divisor[p_primitive];
 }
-void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append) {
+void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, const RenderDataRD *p_render_data, PassMode p_pass_mode, bool p_using_sdfgi, bool p_using_opaque_gi, bool p_using_motion_pass, bool p_append, bool p_texel_native_eye) {
 	RendererRD::MeshStorage *mesh_storage = RendererRD::MeshStorage::get_singleton();
 	uint64_t frame = RSG::rasterizer->get_frame_number();
 	bool texel_splatting_replacement_active = false;
@@ -1029,6 +1033,12 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 		}
 
 		fade_alpha *= inst->force_alpha * inst->parent_fade_alpha;
+		// Native Eye must select the same opaque replacement surfaces as the
+		// main color pass. Faded instances remain in ordinary Forward+ alpha.
+		bool force_alpha = fade_alpha < FADE_ALPHA_PASS_THRESHOLD;
+#ifdef DEBUG_ENABLED
+		force_alpha |= unlikely(get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW);
+#endif
 
 		flags = (flags & ~INSTANCE_DATA_FLAGS_FADE_MASK) | (uint32_t(fade_alpha * 255.0) << INSTANCE_DATA_FLAGS_FADE_SHIFT);
 
@@ -1151,7 +1161,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					indices = _indices_to_primitives(surf->primitive, indices);
 					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
 						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
+					} else if (p_render_list == RENDER_LIST_SECONDARY && !p_texel_native_eye) { //shadow
 						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += indices;
 					}
 				}
@@ -1164,7 +1174,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 					to_draw *= inst->instance_count;
 					if (p_render_list == RENDER_LIST_OPAQUE) { //opaque
 						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_VISIBLE][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += to_draw;
-					} else if (p_render_list == RENDER_LIST_SECONDARY) { //shadow
+					} else if (p_render_list == RENDER_LIST_SECONDARY && !p_texel_native_eye) { //shadow
 						p_render_data->render_info->info[RSE::VIEWPORT_RENDER_INFO_TYPE_SHADOW][RSE::VIEWPORT_RENDER_INFO_PRIMITIVES_IN_FRAME] += to_draw;
 					}
 				}
@@ -1172,16 +1182,6 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 
 			// ADD Element
 			if (p_pass_mode == PASS_MODE_COLOR) {
-#ifdef DEBUG_ENABLED
-				bool force_alpha = unlikely(get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_OVERDRAW);
-#else
-				bool force_alpha = false;
-#endif
-
-				if (fade_alpha < FADE_ALPHA_PASS_THRESHOLD) {
-					force_alpha = true;
-				}
-
 				const bool texel_splatting_replaces_surface = texel_splatting_replacement_active && p_render_data->reflection_probe.is_null() && inst_matches_texel_capture_layers && inst->texel_splatting_enabled && !force_alpha && surf->texel_splatting_mode != RSE::MATERIAL_TEXEL_SPLATTING_FORCE_DISABLE && !(surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA);
 
 				if (!texel_splatting_replaces_surface && !force_alpha && (surf->flags & (GeometryInstanceSurfaceDataCache::FLAG_PASS_DEPTH | GeometryInstanceSurfaceDataCache::FLAG_PASS_OPAQUE))) {
@@ -1227,7 +1227,7 @@ void RenderForwardClustered::_fill_render_list(RenderListType p_render_list, con
 				}
 			} else if (p_pass_mode == PASS_MODE_DEPTH_MATERIAL || p_pass_mode == PASS_MODE_TEXEL_GBUFFER) {
 				if (p_pass_mode == PASS_MODE_TEXEL_GBUFFER) {
-					if (!inst->texel_splatting_enabled || surf->texel_splatting_mode == RSE::MATERIAL_TEXEL_SPLATTING_FORCE_DISABLE || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA)) {
+					if (!inst_matches_texel_capture_layers || !inst->texel_splatting_enabled || surf->texel_splatting_mode == RSE::MATERIAL_TEXEL_SPLATTING_FORCE_DISABLE || (surf->flags & GeometryInstanceSurfaceDataCache::FLAG_PASS_ALPHA) || (p_texel_native_eye && (force_alpha || p_render_data->reflection_probe.is_valid()))) {
 						surf = surf->next;
 						continue;
 					}
@@ -1971,6 +1971,17 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	// May have changed due to the above (light buffer enlarged, as an example).
 	_update_render_base_uniform_set();
+	if (!is_reflection_probe && rb_data.is_valid() && rb_data->texel_splat_pre_transparent_draw_pending &&
+			rb_data->texel_splat_pipeline != nullptr && rb_data->texel_splat_pipeline->is_native_eye_enabled()) {
+		// Main camera/culling are now available, while the opaque replacement list
+		// has not been built yet. A failed preflight can retain ordinary Forward+.
+		if (!_render_texel_splat_native_eye(p_render_data)) {
+			rb_data->texel_splat_pre_transparent_draw_pending = false;
+			rb_data->texel_splat_pipeline->set_native_eye_ready(false);
+			rb_data->texel_splat_pipeline->discard_prepared_resolve_and_composite();
+			WARN_PRINT_ONCE("Native Eye geometry preparation failed. Keeping normal Forward+ for this frame.");
+		}
+	}
 
 	_fill_render_list(RENDER_LIST_OPAQUE, p_render_data, PASS_MODE_COLOR, using_sdfgi, using_sdfgi || using_voxelgi, using_motion_pass);
 	render_list[RENDER_LIST_OPAQUE].sort_by_key();
@@ -3142,6 +3153,10 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 	const float camera_cut_distance = MAX(grid_step, float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/camera_cut_distance")));
 	const uint32_t capture_layer_mask = uint32_t(int64_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/capture_layer_mask")));
 	const uint32_t face_coverage_mode = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/face_coverage_mode")), 0, 1));
+	const bool material_anchor = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/experimental_point_splat_enabled")) &&
+			bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_enabled")) &&
+			bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_material_anchor"));
+	const float material_anchor_spacing = material_anchor ? CLAMP(float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_spacing")), 0.015625f, 2.0f) : 0.0f;
 	const Vector3 camera_position = p_camera_data->main_transform.origin;
 	const Vector3 camera_forward = -p_camera_data->main_transform.basis.get_column(Vector3::AXIS_Z).normalized();
 	const Vector3 snapped_origin(
@@ -3155,6 +3170,7 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 		state.scenario = p_scenario;
 		state.visible_layers = p_visible_layers;
 		state.capture_layer_mask = capture_layer_mask;
+		state.material_anchor_spacing = material_anchor_spacing;
 		state.face_coverage_mode = face_coverage_mode;
 		state.grid_step = grid_step;
 		state.probe_far = p_camera_data->main_projection.get_z_far();
@@ -3167,7 +3183,9 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 	};
 
 	const bool camera_cut = state.initialized && (camera_position.distance_to(state.last_camera_position) > camera_cut_distance || camera_forward.dot(state.last_camera_forward) < -0.5f);
-	const bool ownership_changed = state.initialized && (state.scenario != p_scenario || state.visible_layers != p_visible_layers || state.capture_layer_mask != capture_layer_mask || state.face_coverage_mode != face_coverage_mode || !Math::is_equal_approx(state.grid_step, grid_step) || !Math::is_equal_approx(state.probe_far, p_camera_data->main_projection.get_z_far()));
+	// The capture alpha encoding and material cell size belong to cached probe
+	// contents. Invalidate all slots before switching back to legacy drawing.
+	const bool ownership_changed = state.initialized && (state.scenario != p_scenario || state.visible_layers != p_visible_layers || state.capture_layer_mask != capture_layer_mask || state.face_coverage_mode != face_coverage_mode || !Math::is_equal_approx(state.grid_step, grid_step) || !Math::is_equal_approx(state.material_anchor_spacing, material_anchor_spacing) || !Math::is_equal_approx(state.probe_far, p_camera_data->main_projection.get_z_far()));
 	if (!state.initialized || camera_cut || ownership_changed) {
 		reset_state();
 	} else {
@@ -3189,8 +3207,9 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 			const uint32_t old_previous_probe_index = state.previous_probe_index;
 			const bool previous_matches_target = snapped_origin.is_equal_approx(state.probe_origins[old_previous_probe_index]) && state.valid_face_masks[old_previous_probe_index] == all_face_mask;
 			if (previous_matches_target) {
-				// A/B/A motion can reuse the retained A slot without recapture. The
-				// old Current becomes Previous so the transition remains continuous.
+				// A/B/A motion can reuse the retained A slot and its sampling origin.
+				// Point mode refreshes its contents below; the old Current becomes
+				// Previous so the transition remains continuous.
 				state.current_probe_index = old_previous_probe_index;
 				state.previous_probe_index = old_current_probe_index;
 				state.transition_fade = 0.0f;
@@ -3220,13 +3239,17 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 
 	const uint32_t all_face_mask = (1u << TexelSplatPipelineRD::get_static_probe_face_count()) - 1u;
 	const uint32_t eye_face_mask = all_face_mask;
+	// Keep point sampling origins stable without freezing scene contents. Read
+	// the setting here because the pipeline reloads it later during presentation
+	// preparation, and a runtime switch must refresh Current on its first frame.
+	const bool refresh_point_contents = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/experimental_point_splat_enabled"));
 	r_frame_plan = TexelSplatProbeFramePlan();
 	for (uint32_t probe = 0; probe < 3; probe++) {
 		r_frame_plan.probe_origins[probe] = state.probe_origins[probe];
 	}
 	r_frame_plan.capture_face_masks[0] = eye_face_mask;
 	r_frame_plan.draw_face_masks[0] = eye_face_mask;
-	const uint32_t current_capture_face_mask = all_face_mask & ~state.valid_face_masks[state.current_probe_index];
+	const uint32_t current_capture_face_mask = refresh_point_contents ? all_face_mask : (all_face_mask & ~state.valid_face_masks[state.current_probe_index]);
 	r_frame_plan.capture_face_masks[state.current_probe_index] = current_capture_face_mask;
 	r_frame_plan.draw_face_masks[state.current_probe_index] = all_face_mask;
 	const uint32_t current_layer_mask = all_face_mask << (state.current_probe_index * TexelSplatPipelineRD::get_static_probe_face_count());
@@ -3234,9 +3257,14 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 	const bool debug_transition_forced = transition_fade_override >= 0.0f && state.valid_face_masks[state.previous_probe_index] == all_face_mask;
 	const bool draw_previous = state.transitioning || state.transition_pending || debug_transition_forced;
 	const uint32_t previous_face_mask = draw_previous ? state.valid_face_masks[state.previous_probe_index] : 0u;
+	// Previous is another sampling origin, not an older scene time. Refresh it
+	// whenever it can contribute so transitions use current geometry/materials
+	// at both origins. Settled, inactive Previous remains cached.
+	const uint32_t previous_capture_face_mask = refresh_point_contents ? previous_face_mask : 0u;
 	const uint32_t previous_layer_mask = previous_face_mask << (state.previous_probe_index * TexelSplatPipelineRD::get_static_probe_face_count());
+	r_frame_plan.capture_face_masks[state.previous_probe_index] = previous_capture_face_mask;
 	r_frame_plan.draw_face_masks[state.previous_probe_index] = previous_face_mask;
-	r_frame_plan.capture_layer_mask = eye_face_mask | (current_capture_face_mask << (state.current_probe_index * TexelSplatPipelineRD::get_static_probe_face_count()));
+	r_frame_plan.capture_layer_mask = eye_face_mask | (current_capture_face_mask << (state.current_probe_index * TexelSplatPipelineRD::get_static_probe_face_count())) | (previous_capture_face_mask << (state.previous_probe_index * TexelSplatPipelineRD::get_static_probe_face_count()));
 	r_frame_plan.draw_layer_mask = eye_face_mask | current_layer_mask | previous_layer_mask;
 	r_frame_plan.current_probe_index = state.current_probe_index;
 	r_frame_plan.previous_probe_index = state.previous_probe_index;
@@ -3250,8 +3278,10 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 			const Vector3 &current_origin = state.probe_origins[state.current_probe_index];
 			const Vector3 &previous_origin = state.probe_origins[state.previous_probe_index];
 			print_line("TexelSplat frame_plan frame=" + String::num_uint64(state.schedule_frame) +
-					" phase=Stage5-Phase2-ComplementaryTransition" +
-					" source=GridDitherEyeFallback" +
+					" phase=Stage5-ProbeLifecycle" +
+					" source=EyeCurrentPreviousRoles" +
+					" content_refresh=" + String(refresh_point_contents ? "all_active" : "fill_missing") +
+					" material_anchor_spacing=" + String::num(material_anchor_spacing, 6) +
 					" generation=" + String::num_uint64(state.generation) +
 					" current=" + itos(state.current_probe_index) +
 					" previous=" + itos(state.previous_probe_index) +
@@ -3269,6 +3299,50 @@ bool RenderForwardClustered::prepare_texel_splat_probe_frame(const Ref<RenderSce
 	state.last_camera_forward = camera_forward;
 	state.schedule_frame++;
 	return r_frame_plan.capture_layer_mask != 0 && r_frame_plan.draw_layer_mask != 0;
+}
+
+bool RenderForwardClustered::_render_texel_splat_native_eye(RenderDataRD *p_render_data) {
+	ERR_FAIL_NULL_V(p_render_data, false);
+	Ref<RenderSceneBuffersRD> rb = p_render_data->render_buffers;
+	ERR_FAIL_COND_V(rb.is_null() || p_render_data->scene_data->view_count != 1 || rb->get_msaa_3d() != RSE::VIEWPORT_MSAA_DISABLED, false);
+	Ref<RenderBufferDataForwardClustered> rb_data = rb->get_custom_data(RB_SCOPE_FORWARD_CLUSTERED);
+	ERR_FAIL_COND_V(rb_data.is_null() || rb_data->texel_splat_pipeline == nullptr, false);
+	TexelSplatPipelineRD *pipeline = rb_data->texel_splat_pipeline;
+	pipeline->set_native_eye_ready(false);
+	RID framebuffer = pipeline->get_native_eye_framebuffer();
+	ERR_FAIL_COND_V(framebuffer.is_null() || !RD::get_singleton()->framebuffer_is_valid(framebuffer), false);
+	const Size2i screen_size = rb->get_internal_size();
+	ERR_FAIL_COND_V(screen_size.x <= 0 || screen_size.y <= 0, false);
+
+	scene_shader.enable_advanced_shader_group();
+	const uint32_t uniform_index = _setup_environment(p_render_data, true, screen_size, screen_size, Color(), false);
+	_fill_render_list(RENDER_LIST_SECONDARY, p_render_data, PASS_MODE_TEXEL_GBUFFER, false, false, false, false, true);
+	render_list[RENDER_LIST_SECONDARY].sort_by_key();
+	_fill_instance_data(RENDER_LIST_SECONDARY);
+	RID uniform_set = _setup_render_pass_uniform_set(RENDER_LIST_SECONDARY, p_render_data, RID(), rb->get_samplers(), uniform_index);
+	ERR_FAIL_COND_V(uniform_set.is_null() || !RD::get_singleton()->uniform_set_is_valid(uniform_set), false);
+	// Match the actual main-camera UBO, including its Y correction and any
+	// projection jitter, instead of assuming the earlier probe preflight matrix.
+	const Projection view_projection = p_render_data->scene_data->get_cam_projection() * Projection(p_render_data->scene_data->cam_transform.affine_inverse());
+	ERR_FAIL_COND_V(!pipeline->set_native_eye_view_projection(view_projection), false);
+	Vector<Color> clear;
+	for (uint32_t attachment = 0; attachment < 4; attachment++) {
+		clear.push_back(Color(0, 0, 0, 0));
+	}
+	// The existing main camera has flip_y=true and matches the composite's
+	// depth-corrected projection. Probe captures deliberately use another winding.
+	const bool reverse_cull = p_render_data->scene_data->cam_transform.basis.determinant() < 0.0f;
+	RenderListParameters parameters(render_list[RENDER_LIST_SECONDARY].elements.ptr(), render_list[RENDER_LIST_SECONDARY].element_info.ptr(), render_list[RENDER_LIST_SECONDARY].elements.size(), reverse_cull, PASS_MODE_TEXEL_GBUFFER, 0, true, false, uniform_set, false, Vector2(), p_render_data->scene_data->lod_distance_multiplier, p_render_data->scene_data->screen_mesh_lod_threshold);
+	RENDER_TIMESTAMP("TS Native Eye Begin");
+	RD::get_singleton()->draw_command_begin_label("Texel Native Eye Geometry");
+	_render_list_with_draw_list(&parameters, framebuffer, RD::DRAW_CLEAR_ALL, clear, 0.0f);
+	RD::get_singleton()->draw_command_end_label();
+	RENDER_TIMESTAMP("TS Native Eye End");
+	pipeline->set_native_eye_ready(true);
+	if (bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/debug/log_counters"))) {
+		print_line("TexelSplat native_eye_raster ready=true width=" + itos(screen_size.x) + " height=" + itos(screen_size.y) + " surfaces=" + itos(render_list[RENDER_LIST_SECONDARY].elements.size()));
+	}
+	return true;
 }
 
 void RenderForwardClustered::render_texel_splat_probe_gbuffer(const Ref<RenderSceneBuffers> &p_render_buffers, const RendererSceneRender::CameraData *p_camera_data, const PagedArray<RenderGeometryInstance *> &p_instances, RID p_environment, RID p_camera_attributes, uint32_t p_probe_layer, float p_screen_mesh_lod_threshold) {
@@ -3443,7 +3517,7 @@ void RenderForwardClustered::queue_texel_splat_pre_transparent_draw(const Ref<Re
 		return;
 	}
 	if (!_prepare_texel_splat_composite(p_render_buffers, p_camera_data, final_frame_plan)) {
-		WARN_PRINT_ONCE("Texel splatting Stage 5 Phase 2 could not prepare the screen-grid composite. Skipping replacement for this frame.");
+		WARN_PRINT_ONCE("Texel splatting could not prepare the active presentation. Skipping replacement for this frame.");
 		return;
 	}
 
@@ -3476,7 +3550,7 @@ bool RenderForwardClustered::_prepare_texel_splat_composite(const Ref<RenderScen
 	ERR_FAIL_NULL_V(texel_splat_pipeline, false);
 
 	if (!rb->has_depth_texture()) {
-		WARN_PRINT_ONCE("Texel splatting screen-grid composite requested, but the render buffer has no depth texture. Keeping normal Forward+ for this frame.");
+		WARN_PRINT_ONCE("Texel splatting presentation requested, but the render buffer has no depth texture. Keeping normal Forward+ for this frame.");
 		return false;
 	}
 	RID framebuffer = FramebufferCacheRD::get_singleton()->get_cache(rb->get_internal_texture(), rb->get_depth_texture());
@@ -3496,9 +3570,9 @@ void RenderForwardClustered::_draw_prepared_texel_splats(const Ref<RenderSceneBu
 	DEV_ASSERT(rb_data.is_valid());
 	DEV_ASSERT(rb_data->texel_splat_pipeline != nullptr);
 
-	RENDER_TIMESTAMP("TS Screen Grid Resolve Begin");
+	RENDER_TIMESTAMP("TS Presentation Begin");
 	rb_data->texel_splat_pipeline->execute_prepared_resolve_and_composite();
-	RENDER_TIMESTAMP("TS Screen Grid Resolve End");
+	RENDER_TIMESTAMP("TS Presentation End");
 }
 
 void RenderForwardClustered::_render_uv2(const PagedArray<RenderGeometryInstance *> &p_instances, RID p_framebuffer, const Rect2i &p_region) {

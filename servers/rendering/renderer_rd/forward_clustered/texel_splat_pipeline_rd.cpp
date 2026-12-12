@@ -80,6 +80,7 @@ bool TexelSplatPipelineRD::initialize() {
 void TexelSplatPipelineRD::free() {
 	discard_prepared_resolve_and_composite();
 	_free_screen_grid_resources(screen_grid);
+	_free_point_resources();
 	_free_draw_resources();
 	_free_process_resources();
 	_free_probe_framebuffers();
@@ -136,29 +137,44 @@ bool TexelSplatPipelineRD::process_probe_data(uint32_t p_active_layer_mask) {
 
 bool TexelSplatPipelineRD::prepare_resolve_and_composite(RID p_framebuffer, const Projection &p_view_projection, float p_camera_far, const Vector<Transform3D> &p_probe_transforms, const Size2i &p_viewport_size, const Vector3 &p_camera_position, float p_grid_step, uint32_t p_eye_face_mask, uint32_t p_current_face_mask, uint32_t p_previous_face_mask, uint32_t p_current_probe_index, uint32_t p_previous_probe_index, float p_transition_fade, bool p_transitioning, const Vector3 &p_directional_light_direction, const Color &p_directional_light_color, bool p_directional_light_enabled) {
 	discard_prepared_resolve_and_composite();
+	native_eye_ready = false;
 	ERR_FAIL_COND_V(!initialized, false);
 	ERR_FAIL_COND_V(p_framebuffer.is_null(), false);
-	ERR_FAIL_COND_V(resolve_pipeline.is_null(), false);
-	ERR_FAIL_COND_V(composite_shader_rd.is_null(), false);
 	ERR_FAIL_COND_V(draw_state_buffer.is_null(), false);
 	ERR_FAIL_COND_V(p_probe_transforms.size() != PROBE_LAYER_COUNT, false);
 	ERR_FAIL_COND_V(p_current_probe_index == 0 || p_current_probe_index >= PROBE_COUNT, false);
 	ERR_FAIL_COND_V(p_previous_probe_index == 0 || p_previous_probe_index >= PROBE_COUNT, false);
 
 	_load_project_settings();
-	if (!ensure_screen_grid(p_viewport_size)) {
-		return false;
-	}
-	ERR_FAIL_COND_V(screen_grid.resolve_uniform_set.is_null(), false);
-	ERR_FAIL_COND_V(screen_grid.composite_uniform_set.is_null(), false);
 
 	RenderingDevice *rd = RD::get_singleton();
 	ERR_FAIL_NULL_V(rd, false);
 	ERR_FAIL_COND_V(!rd->framebuffer_is_valid(p_framebuffer), false);
-	ERR_FAIL_COND_V(!rd->uniform_set_is_valid(screen_grid.resolve_uniform_set), false);
-	ERR_FAIL_COND_V(!rd->uniform_set_is_valid(screen_grid.composite_uniform_set), false);
-	RID render_pipeline = composite_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer));
-	ERR_FAIL_COND_V(render_pipeline.is_null(), false);
+	RID render_pipeline;
+	if (experimental_point_splat_enabled) {
+		if (!_ensure_point_resources(p_viewport_size)) {
+			return false;
+		}
+		ERR_FAIL_COND_V(point_uniform_set.is_null() || !rd->uniform_set_is_valid(point_uniform_set), false);
+		ERR_FAIL_COND_V(point_resolve.composite_uniform_set.is_null() || !rd->uniform_set_is_valid(point_resolve.composite_uniform_set), false);
+		ERR_FAIL_COND_V(point_resolve.candidates[0].framebuffer.is_null(), false);
+		prepared_point_candidate_pipeline = point_candidate_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(point_resolve.candidates[0].framebuffer));
+		ERR_FAIL_COND_V(prepared_point_candidate_pipeline.is_null(), false);
+		render_pipeline = point_composite_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer));
+		ERR_FAIL_COND_V(render_pipeline.is_null(), false);
+	} else {
+		ERR_FAIL_COND_V(resolve_pipeline.is_null(), false);
+		ERR_FAIL_COND_V(composite_shader_rd.is_null(), false);
+		if (!ensure_screen_grid(p_viewport_size)) {
+			return false;
+		}
+		ERR_FAIL_COND_V(screen_grid.resolve_uniform_set.is_null(), false);
+		ERR_FAIL_COND_V(screen_grid.composite_uniform_set.is_null(), false);
+		ERR_FAIL_COND_V(!rd->uniform_set_is_valid(screen_grid.resolve_uniform_set), false);
+		ERR_FAIL_COND_V(!rd->uniform_set_is_valid(screen_grid.composite_uniform_set), false);
+		render_pipeline = composite_pipeline.get_render_pipeline(RD::INVALID_ID, rd->framebuffer_get_format(p_framebuffer));
+		ERR_FAIL_COND_V(render_pipeline.is_null(), false);
+	}
 
 	DrawState draw_state;
 	RendererRD::MaterialStorage::store_camera(p_view_projection, draw_state.view_projection);
@@ -171,8 +187,8 @@ bool TexelSplatPipelineRD::prepare_resolve_and_composite(RID p_framebuffer, cons
 	draw_state.params[1] = float(p_viewport_size.x);
 	draw_state.params[2] = float(p_viewport_size.y);
 	draw_state.params[3] = MAX(p_camera_far, 0.001f);
-	draw_state.grid_params[0] = float(screen_grid.size.x);
-	draw_state.grid_params[1] = float(screen_grid.size.y);
+	draw_state.grid_params[0] = float(experimental_point_splat_enabled ? p_viewport_size.x : screen_grid.size.x);
+	draw_state.grid_params[1] = float(experimental_point_splat_enabled ? p_viewport_size.y : screen_grid.size.y);
 	draw_state.grid_params[2] = float(pixel_scale);
 	draw_state.grid_params[3] = MAX(p_grid_step, 0.001f);
 	draw_state.debug_params[0] = float(debug_view);
@@ -219,22 +235,49 @@ bool TexelSplatPipelineRD::prepare_resolve_and_composite(RID p_framebuffer, cons
 	prepared_composite_framebuffer = p_framebuffer;
 	prepared_composite_pipeline = render_pipeline;
 	prepared_draw_state = draw_state;
+	point_splat_prepared = experimental_point_splat_enabled;
 	composite_prepared = true;
 	return true;
+}
+
+bool TexelSplatPipelineRD::set_native_eye_view_projection(const Projection &p_view_projection) {
+	ERR_FAIL_COND_V(!composite_prepared || !point_splat_prepared || draw_state_buffer.is_null(), false);
+	RendererRD::MaterialStorage::store_camera(p_view_projection, prepared_draw_state.view_projection);
+	RendererRD::MaterialStorage::store_camera(p_view_projection.inverse(), prepared_draw_state.inverse_view_projection);
+	return RD::get_singleton()->buffer_update(draw_state_buffer, 0, sizeof(DrawState), &prepared_draw_state) == OK;
 }
 
 void TexelSplatPipelineRD::execute_prepared_resolve_and_composite() {
 	DEV_ASSERT(composite_prepared);
 	DEV_ASSERT(prepared_composite_framebuffer.is_valid());
 	DEV_ASSERT(prepared_composite_pipeline.is_valid());
-	DEV_ASSERT(screen_grid.resolve_uniform_set.is_valid());
-	DEV_ASSERT(screen_grid.composite_uniform_set.is_valid());
+	if (point_splat_prepared) {
+		DEV_ASSERT(point_uniform_set.is_valid());
+		DEV_ASSERT(point_resolve.composite_uniform_set.is_valid());
+		DEV_ASSERT(prepared_point_candidate_pipeline.is_valid());
+	} else {
+		DEV_ASSERT(screen_grid.resolve_uniform_set.is_valid());
+		DEV_ASSERT(screen_grid.composite_uniform_set.is_valid());
+	}
 
 	RenderingDevice *rd = RD::get_singleton();
 	DEV_ASSERT(rd != nullptr);
 	RID framebuffer = prepared_composite_framebuffer;
 	RID render_pipeline = prepared_composite_pipeline;
+	RID candidate_pipeline = prepared_point_candidate_pipeline;
+	const bool draw_points = point_splat_prepared;
+	const DrawState draw_state = prepared_draw_state;
 	discard_prepared_resolve_and_composite();
+
+	if (draw_points) {
+		rd->draw_command_begin_label("Raster Texel Point Candidates");
+		_draw_prepared_point_candidates(rd, candidate_pipeline, draw_state);
+		rd->draw_command_end_label();
+		rd->draw_command_begin_label("Resolve Texel Point Ownership");
+		_composite_prepared_points(rd, framebuffer, render_pipeline);
+		rd->draw_command_end_label();
+		return;
+	}
 
 	rd->draw_command_begin_label("Resolve Texel Splat Screen Grid");
 
@@ -257,7 +300,9 @@ void TexelSplatPipelineRD::execute_prepared_resolve_and_composite() {
 void TexelSplatPipelineRD::discard_prepared_resolve_and_composite() {
 	prepared_composite_framebuffer = RID();
 	prepared_composite_pipeline = RID();
+	prepared_point_candidate_pipeline = RID();
 	composite_prepared = false;
+	point_splat_prepared = false;
 }
 
 void TexelSplatPipelineRD::_load_project_settings() {
@@ -267,6 +312,43 @@ void TexelSplatPipelineRD::_load_project_settings() {
 	}
 	splat_expansion_texels = CLAMP(float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/splat_expansion_texels")), 0.0f, 2.0f);
 	pixel_scale = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/pixel_scale")), 1, 8));
+	point_size_pixels = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_size_pixels")), 4, 8));
+	if (point_size_pixels <= 5) {
+		point_size_pixels = 4;
+	} else if (point_size_pixels <= 7) {
+		point_size_pixels = 6;
+	} else {
+		point_size_pixels = 8;
+	}
+	point_art_cell_size = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_art_cell_size")), 1, 16));
+	if (point_art_cell_size <= 1) {
+		point_art_cell_size = 1;
+	} else if (point_art_cell_size <= 2) {
+		point_art_cell_size = 2;
+	} else if (point_art_cell_size <= 4) {
+		point_art_cell_size = 4;
+	} else if (point_art_cell_size <= 8) {
+		point_art_cell_size = 8;
+	} else {
+		point_art_cell_size = 16;
+	}
+	point_max_footprint_pixels = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/debug/point_max_footprint_pixels")), 2, 64));
+	point_appearance_mode = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_appearance_mode")), 0, 2));
+	point_screen_grid_size = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_screen_grid_size")), 1, 8));
+	point_world_lattice_enabled = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_enabled"));
+	point_world_lattice_spacing = CLAMP(float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_spacing")), 0.015625f, 2.0f);
+	point_world_lattice_filter = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_filter"));
+	point_world_lattice_surface_cells = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_surface_cells"));
+	point_world_lattice_coverage_filter = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_coverage_filter"));
+	point_world_lattice_crisp_filter = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_world_lattice_crisp_filter"));
+	point_surface_plane_reconstruction = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_surface_plane_reconstruction"));
+	point_eye_appearance = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_eye_appearance"));
+	point_material_anchor = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_material_anchor"));
+	point_screen_coverage = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_screen_coverage"));
+	point_native_eye = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_native_eye"));
+	point_lod_near = MAX(0.1f, float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_lod_near")));
+	point_lod_far = MAX(point_lod_near + 0.1f, float(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/point_lod_far")));
+	experimental_point_splat_enabled = bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/experimental_point_splat_enabled"));
 	transition_dither_mode = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/transition_dither_mode")), 0, 1));
 	debug_view = uint32_t(CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/debug/view")), 0, int32_t(DEBUG_VIEW_MAX - 1)));
 	debug_probe_layer = CLAMP(int32_t(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/debug/probe_layer")), -4, int32_t(PROBE_LAYER_COUNT - 1));
@@ -320,6 +402,11 @@ void TexelSplatPipelineRD::_debug_log_counters(RenderingDevice *p_rd) {
 	memcpy(&max_alignment_error, &counters.max_alignment_error_bits, sizeof(float));
 
 	print_line("TexelSplat counters frame=" + String::num_uint64(debug_frame_index) +
+			" presentation=" + String(experimental_point_splat_enabled ? "world_point_splat" : "screen_grid") +
+			" point_size_pixels=" + String::num_uint64(point_size_pixels) +
+			" art_cell_size=" + String::num_uint64(point_art_cell_size) +
+			" max_footprint_pixels=" + String::num_uint64(point_max_footprint_pixels) +
+			" probe_stride=1" +
 			" debug_probe_layer=" + itos(debug_probe_layer) +
 			" visible=" + String::num_uint64(counters.visible_count) +
 			" classified=" + String::num_uint64(counters.classified_count) +
@@ -329,6 +416,7 @@ void TexelSplatPipelineRD::_debug_log_counters(RenderingDevice *p_rd) {
 			" cross_face_empty_suppressed=" + String::num_uint64(counters.cross_face_empty_suppressed_count) +
 			" cross_face_edges=" + String::num_uint64(counters.cross_face_edge_count) +
 			" cross_object_continuous=" + String::num_uint64(counters.cross_object_continuity_count) +
+			" drawn_points=" + String::num_uint64(counters.pre_raster_splat_count) +
 			" invalid_base_normal=" + String::num_uint64(counters.invalid_base_surface_normal_count) +
 			" pre_raster_splats=" + String::num_uint64(counters.pre_raster_splat_count) +
 			" invalid_or_nonfinite_splats=" + String::num_uint64(counters.invalid_or_nonfinite_splat_count) +
@@ -646,6 +734,239 @@ bool TexelSplatPipelineRD::_create_draw_resources() {
 	return true;
 }
 
+bool TexelSplatPipelineRD::_ensure_point_resources(const Size2i &p_viewport_size) {
+	RenderingDevice *rd = RD::get_singleton();
+	ERR_FAIL_NULL_V(rd, false);
+	ERR_FAIL_COND_V(draw_state_buffer.is_null(), false);
+	ERR_FAIL_COND_V(p_viewport_size.x <= 0 || p_viewport_size.y <= 0, false);
+
+	if (!point_shader_rd.is_valid()) {
+		Vector<String> point_modes;
+		point_modes.push_back("");
+		point_shader.initialize(point_modes);
+		point_shader_version = point_shader.version_create();
+		point_shader_rd = point_shader.version_get_shader(point_shader_version, 0);
+		ERR_FAIL_COND_V_MSG(point_shader_rd.is_null(), false, "Failed to create texel splatting point-candidate shader.");
+
+		Vector<String> point_composite_modes;
+		point_composite_modes.push_back("");
+		point_composite_shader.initialize(point_composite_modes);
+		point_composite_shader_version = point_composite_shader.version_create();
+		point_composite_shader_rd = point_composite_shader.version_get_shader(point_composite_shader_version, 0);
+		ERR_FAIL_COND_V_MSG(point_composite_shader_rd.is_null(), false, "Failed to create texel splatting point-composite shader.");
+
+		RD::PipelineRasterizationState rasterization_state;
+		rasterization_state.cull_mode = RD::POLYGON_CULL_DISABLED;
+
+		RD::PipelineDepthStencilState candidate_depth_state;
+		candidate_depth_state.enable_depth_test = true;
+		candidate_depth_state.enable_depth_write = true;
+		candidate_depth_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+		point_candidate_pipeline.setup(
+				point_shader_rd,
+				RD::RENDER_PRIMITIVE_TRIANGLES,
+				rasterization_state,
+				RD::PipelineMultisampleState(),
+				candidate_depth_state,
+				RD::PipelineColorBlendState::create_disabled(2),
+				0);
+
+		RD::PipelineDepthStencilState composite_depth_state;
+		composite_depth_state.enable_depth_test = true;
+		composite_depth_state.enable_depth_write = true;
+		composite_depth_state.depth_compare_operator = RD::COMPARE_OP_GREATER_OR_EQUAL;
+		RD::PipelineColorBlendState composite_blend_state = RD::PipelineColorBlendState::create_blend();
+		// Straight RGB coverage, but source alpha must not be multiplied twice.
+		composite_blend_state.attachments.write[0].src_alpha_blend_factor = RD::BLEND_FACTOR_ONE;
+		point_composite_pipeline.setup(
+				point_composite_shader_rd,
+				RD::RENDER_PRIMITIVE_TRIANGLES,
+				rasterization_state,
+				RD::PipelineMultisampleState(),
+				composite_depth_state,
+				// Existing paths output alpha=1. Only the opt-in screen coverage
+				// resolver uses fractional silhouette coverage against the base.
+				composite_blend_state,
+				0);
+
+		RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+		ERR_FAIL_NULL_V(material_storage, false);
+		RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+		ERR_FAIL_COND_V(nearest_sampler.is_null(), false);
+
+		Vector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 0, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_ALBEDO].texture })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 1, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_NORMAL].texture })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 2, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_RADIAL].texture })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 3, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_OBJECT_ID].texture })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, visible_refs_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, splat_flags_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, draw_state_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, counter_buffer));
+		point_uniform_set = rd->uniform_set_create(uniforms, point_shader_rd, 0);
+		ERR_FAIL_COND_V_MSG(point_uniform_set.is_null(), false, "Failed to create texel splatting point-candidate uniform set.");
+	}
+
+	ERR_FAIL_COND_V(point_uniform_set.is_null() || !rd->uniform_set_is_valid(point_uniform_set), false);
+	if (point_resolve.size != p_viewport_size ||
+			(point_native_eye && point_resolve.native_eye.framebuffer.is_null()) ||
+			point_resolve.composite_uniform_set.is_null() ||
+			!rd->uniform_set_is_valid(point_resolve.composite_uniform_set)) {
+		PointResolveResources new_resources;
+		if (!_create_point_resolve_resources(p_viewport_size, new_resources)) {
+			_free_point_resolve_resources(new_resources);
+			return false;
+		}
+		_free_point_resolve_resources(point_resolve);
+		point_resolve = new_resources;
+	}
+
+	return true;
+}
+
+bool TexelSplatPipelineRD::_create_point_resolve_resources(const Size2i &p_viewport_size, PointResolveResources &r_resources) {
+	RenderingDevice *rd = RD::get_singleton();
+	ERR_FAIL_NULL_V(rd, false);
+	ERR_FAIL_COND_V(point_composite_shader_rd.is_null(), false);
+	ERR_FAIL_COND_V(draw_state_buffer.is_null(), false);
+
+	const uint32_t color_usage = RD::TEXTURE_USAGE_COLOR_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	const uint32_t depth_usage = RD::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+	const RD::DataFormat depth_format = _select_depth_format(depth_usage);
+	ERR_FAIL_COND_V(depth_format == RD::DATA_FORMAT_MAX, false);
+	ERR_FAIL_COND_V_MSG(!_is_format_supported(RD::DATA_FORMAT_R8G8B8A8_UNORM, color_usage, "point candidate color"), false, "Texel point candidate color format is unsupported.");
+	ERR_FAIL_COND_V_MSG(!_is_format_supported(RD::DATA_FORMAT_R32G32_UINT, color_usage, "point candidate meta"), false, "Texel point candidate meta format is unsupported.");
+
+	for (uint32_t role = 0; role < PROBE_COUNT; role++) {
+		PointCandidateResources &candidate = r_resources.candidates[role];
+		candidate.color = _create_screen_grid_texture(RD::DATA_FORMAT_R8G8B8A8_UNORM, p_viewport_size, color_usage, "point candidate color");
+		ERR_FAIL_COND_V(candidate.color.is_null(), false);
+		candidate.meta = _create_screen_grid_texture(RD::DATA_FORMAT_R32G32_UINT, p_viewport_size, color_usage, "point candidate meta");
+		ERR_FAIL_COND_V(candidate.meta.is_null(), false);
+		candidate.depth = _create_screen_grid_texture(depth_format, p_viewport_size, depth_usage, "point candidate depth");
+		ERR_FAIL_COND_V(candidate.depth.is_null(), false);
+
+		Vector<RID> attachments;
+		attachments.push_back(candidate.color);
+		attachments.push_back(candidate.meta);
+		attachments.push_back(candidate.depth);
+		candidate.framebuffer = rd->framebuffer_create(attachments);
+		ERR_FAIL_COND_V_MSG(candidate.framebuffer.is_null(), false, "Failed to create texel point candidate framebuffer.");
+	}
+	if (point_native_eye) {
+		ERR_FAIL_COND_V_MSG(!_is_format_supported(RD::DATA_FORMAT_R32_SFLOAT, color_usage, "native Eye radial"), false, "Native Eye radial format is unsupported.");
+		ERR_FAIL_COND_V_MSG(!_is_format_supported(RD::DATA_FORMAT_R32_UINT, color_usage, "native Eye object id"), false, "Native Eye object-id format is unsupported.");
+		ProbeLayerData &eye = r_resources.native_eye;
+		eye.albedo_view = _create_screen_grid_texture(RD::DATA_FORMAT_R8G8B8A8_UNORM, p_viewport_size, color_usage, "native Eye albedo");
+		eye.normal_view = _create_screen_grid_texture(RD::DATA_FORMAT_R8G8B8A8_UNORM, p_viewport_size, color_usage, "native Eye normal");
+		eye.radial_view = _create_screen_grid_texture(RD::DATA_FORMAT_R32_SFLOAT, p_viewport_size, color_usage, "native Eye radial");
+		eye.object_id_view = _create_screen_grid_texture(RD::DATA_FORMAT_R32_UINT, p_viewport_size, color_usage, "native Eye object id");
+		eye.depth_view = _create_screen_grid_texture(depth_format, p_viewport_size, depth_usage, "native Eye depth");
+		ERR_FAIL_COND_V(eye.albedo_view.is_null() || eye.normal_view.is_null() || eye.radial_view.is_null() || eye.object_id_view.is_null() || eye.depth_view.is_null(), false);
+		Vector<RID> attachments;
+		attachments.push_back(eye.albedo_view);
+		attachments.push_back(eye.normal_view);
+		attachments.push_back(eye.radial_view);
+		attachments.push_back(eye.object_id_view);
+		attachments.push_back(eye.depth_view);
+		eye.framebuffer = rd->framebuffer_create(attachments);
+		ERR_FAIL_COND_V_MSG(eye.framebuffer.is_null(), false, "Failed to create native Eye geometry framebuffer.");
+	}
+
+	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
+	ERR_FAIL_NULL_V(material_storage, false);
+	RID nearest_sampler = material_storage->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	ERR_FAIL_COND_V(nearest_sampler.is_null(), false);
+
+	Vector<RD::Uniform> uniforms;
+	for (uint32_t role = 0; role < PROBE_COUNT; role++) {
+		const PointCandidateResources &candidate = r_resources.candidates[role];
+		const uint32_t binding = role * 3;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding + 0, Vector<RID>({ nearest_sampler, candidate.color })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding + 1, Vector<RID>({ nearest_sampler, candidate.depth })));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, binding + 2, Vector<RID>({ nearest_sampler, candidate.meta })));
+	}
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, draw_state_buffer));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 10, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_NORMAL].texture })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 11, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_OBJECT_ID].texture })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 12, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_RADIAL].texture })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 13, Vector<RID>({ nearest_sampler, probe_textures[PROBE_TEXTURE_ALBEDO].texture })));
+	// Bind type-compatible 2D placeholders when the opt-in native path is off,
+	// avoiding five extra viewport textures for existing modes.
+	const bool has_native_eye = r_resources.native_eye.framebuffer.is_valid();
+	const ProbeLayerData &native_eye = r_resources.native_eye;
+	const PointCandidateResources &eye_fallback = r_resources.candidates[0];
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 14, Vector<RID>({ nearest_sampler, has_native_eye ? native_eye.albedo_view : eye_fallback.color })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 15, Vector<RID>({ nearest_sampler, has_native_eye ? native_eye.normal_view : eye_fallback.color })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 16, Vector<RID>({ nearest_sampler, has_native_eye ? native_eye.radial_view : eye_fallback.depth })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 17, Vector<RID>({ nearest_sampler, has_native_eye ? native_eye.object_id_view : eye_fallback.meta })));
+	uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_SAMPLER_WITH_TEXTURE, 18, Vector<RID>({ nearest_sampler, has_native_eye ? native_eye.depth_view : eye_fallback.depth })));
+	r_resources.composite_uniform_set = rd->uniform_set_create(uniforms, point_composite_shader_rd, 0);
+	ERR_FAIL_COND_V_MSG(r_resources.composite_uniform_set.is_null(), false, "Failed to create texel point-composite uniform set.");
+	r_resources.size = p_viewport_size;
+	return true;
+}
+
+void TexelSplatPipelineRD::_draw_prepared_point_candidates(RenderingDevice *p_rd, RID p_candidate_pipeline, const DrawState &p_draw_state) {
+	ERR_FAIL_NULL(p_rd);
+	DEV_ASSERT(point_uniform_set.is_valid());
+	DEV_ASSERT(draw_args_buffer.is_valid());
+	DEV_ASSERT(p_candidate_pipeline.is_valid());
+
+	const uint32_t current_probe_index = uint32_t(CLAMP(int32_t(Math::round(p_draw_state.transition_params[1])), 1, int32_t(PROBE_COUNT - 1)));
+	const uint32_t previous_probe_index = uint32_t(CLAMP(int32_t(Math::round(p_draw_state.transition_params[2])), 1, int32_t(PROBE_COUNT - 1)));
+	const uint32_t role_probe_indices[PROBE_COUNT] = { 0, current_probe_index, previous_probe_index };
+	const uint32_t role_masks[PROBE_COUNT] = { p_draw_state.probe_masks[0], p_draw_state.probe_masks[1], p_draw_state.probe_masks[2] };
+	Vector<Color> clear_colors;
+	clear_colors.push_back(Color(0.0, 0.0, 0.0, 0.0));
+	clear_colors.push_back(Color(0.0, 0.0, 0.0, 0.0));
+
+	for (uint32_t role = 0; role < PROBE_COUNT; role++) {
+		const PointCandidateResources &candidate = point_resolve.candidates[role];
+		DEV_ASSERT(candidate.framebuffer.is_valid());
+		RD::DrawListID draw_list = p_rd->draw_list_begin(candidate.framebuffer, RD::DRAW_CLEAR_ALL, clear_colors, 0.0f);
+		if (role_masks[role] == 0u) {
+			p_rd->draw_list_end();
+			continue;
+		}
+		p_rd->draw_list_bind_render_pipeline(draw_list, p_candidate_pipeline);
+		p_rd->draw_list_bind_uniform_set(draw_list, point_uniform_set, 0);
+		PointPushConstant push_constant;
+		push_constant.target_probe_index = role_probe_indices[role];
+		push_constant.source_role = role;
+		push_constant.art_cell_size = point_art_cell_size;
+		push_constant.max_footprint_pixels = point_max_footprint_pixels;
+		p_rd->draw_list_set_push_constant(draw_list, &push_constant, sizeof(PointPushConstant));
+		p_rd->draw_list_draw_indirect(draw_list, false, draw_args_buffer);
+		p_rd->draw_list_end();
+	}
+}
+
+void TexelSplatPipelineRD::_composite_prepared_points(RenderingDevice *p_rd, RID p_framebuffer, RID p_pipeline) {
+	ERR_FAIL_NULL(p_rd);
+	DEV_ASSERT(point_resolve.composite_uniform_set.is_valid());
+	DEV_ASSERT(p_framebuffer.is_valid());
+	DEV_ASSERT(p_pipeline.is_valid());
+	RD::DrawListID draw_list = p_rd->draw_list_begin(p_framebuffer);
+	p_rd->draw_list_bind_render_pipeline(draw_list, p_pipeline);
+	p_rd->draw_list_bind_uniform_set(draw_list, point_resolve.composite_uniform_set, 0);
+	PointAppearancePushConstant push_constant;
+	push_constant.art_cell_size = point_art_cell_size;
+	push_constant.mode = point_appearance_mode;
+	push_constant.lod_near = point_lod_near;
+	push_constant.lod_far = point_lod_far;
+	push_constant.screen_grid_size = point_screen_grid_size;
+	push_constant.world_lattice_enabled = point_world_lattice_enabled ? 1u : 0u;
+	push_constant.world_lattice_spacing = point_world_lattice_spacing;
+	push_constant.anchor_flags = (point_world_lattice_filter ? 1u : 0u) | (point_world_lattice_surface_cells ? 2u : 0u) | (point_world_lattice_coverage_filter ? 4u : 0u);
+	push_constant.anchor_flags |= (point_world_lattice_crisp_filter ? 8u : 0u) | (point_surface_plane_reconstruction ? 16u : 0u) | (point_eye_appearance ? 32u : 0u) | (point_screen_coverage ? 64u : 0u);
+	push_constant.anchor_flags |= point_material_anchor ? 128u : 0u;
+	push_constant.anchor_flags |= point_native_eye && native_eye_ready ? 256u : 0u;
+	p_rd->draw_list_set_push_constant(draw_list, &push_constant, sizeof(PointAppearancePushConstant));
+	p_rd->draw_list_draw(draw_list, false, 1u, 3u);
+	p_rd->draw_list_end();
+}
+
 bool TexelSplatPipelineRD::ensure_screen_grid(const Size2i &p_viewport_size) {
 	ERR_FAIL_COND_V(!initialized, false);
 	ERR_FAIL_COND_V(p_viewport_size.x <= 0 || p_viewport_size.y <= 0, false);
@@ -887,6 +1208,76 @@ void TexelSplatPipelineRD::_free_draw_resources() {
 		composite_shader_version = RID();
 	}
 	composite_shader_rd = RID();
+}
+
+void TexelSplatPipelineRD::_free_point_resources() {
+	RenderingDevice *rd = RD::get_singleton();
+	ERR_FAIL_NULL(rd);
+
+	_free_point_resolve_resources(point_resolve);
+
+	if (point_uniform_set.is_valid() && rd->uniform_set_is_valid(point_uniform_set)) {
+		rd->free_rid(point_uniform_set);
+	}
+	point_uniform_set = RID();
+
+	point_candidate_pipeline.clear();
+	point_composite_pipeline.clear();
+
+	if (point_shader_version.is_valid()) {
+		point_shader.version_free(point_shader_version);
+		point_shader_version = RID();
+	}
+	point_shader_rd = RID();
+
+	if (point_composite_shader_version.is_valid()) {
+		point_composite_shader.version_free(point_composite_shader_version);
+		point_composite_shader_version = RID();
+	}
+	point_composite_shader_rd = RID();
+}
+
+void TexelSplatPipelineRD::_free_point_resolve_resources(PointResolveResources &r_resources) {
+	RenderingDevice *rd = RD::get_singleton();
+	ERR_FAIL_NULL(rd);
+
+	if (r_resources.composite_uniform_set.is_valid() && rd->uniform_set_is_valid(r_resources.composite_uniform_set)) {
+		rd->free_rid(r_resources.composite_uniform_set);
+	}
+	r_resources.composite_uniform_set = RID();
+
+	for (uint32_t role = 0; role < PROBE_COUNT; role++) {
+		PointCandidateResources &candidate = r_resources.candidates[role];
+		if (candidate.framebuffer.is_valid()) {
+			rd->free_rid(candidate.framebuffer);
+			candidate.framebuffer = RID();
+		}
+		if (candidate.color.is_valid()) {
+			rd->free_rid(candidate.color);
+			candidate.color = RID();
+		}
+		if (candidate.depth.is_valid()) {
+			rd->free_rid(candidate.depth);
+			candidate.depth = RID();
+		}
+		if (candidate.meta.is_valid()) {
+			rd->free_rid(candidate.meta);
+			candidate.meta = RID();
+		}
+	}
+	ProbeLayerData &native_eye = r_resources.native_eye;
+	if (native_eye.framebuffer.is_valid()) {
+		rd->free_rid(native_eye.framebuffer);
+		native_eye.framebuffer = RID();
+	}
+	RID *native_textures[] = { &native_eye.albedo_view, &native_eye.normal_view, &native_eye.radial_view, &native_eye.object_id_view, &native_eye.depth_view };
+	for (RID *texture : native_textures) {
+		if (texture->is_valid()) {
+			rd->free_rid(*texture);
+			*texture = RID();
+		}
+	}
+	r_resources.size = Size2i();
 }
 
 void TexelSplatPipelineRD::_free_screen_grid_resources(ScreenGridResources &r_resources) {

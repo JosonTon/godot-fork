@@ -36,6 +36,8 @@
 #include "core/templates/vector.h"
 #include "servers/rendering/renderer_rd/pipeline_cache_rd.h"
 #include "servers/rendering/renderer_rd/shaders/texel_splat/texel_splat_composite.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/texel_splat/texel_splat_point.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/texel_splat/texel_splat_point_composite.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/texel_splat/texel_splat_process.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/texel_splat/texel_splat_resolve.glsl.gen.h"
 #include "servers/rendering/rendering_device.h"
@@ -139,6 +141,24 @@ class TexelSplatPipelineRD {
 	};
 	static_assert(sizeof(DrawState) == 2592, "Texel splatting DrawState must match the std430 shader ABI.");
 
+	struct PointPushConstant {
+		uint32_t target_probe_index = 0;
+		uint32_t source_role = 0;
+		uint32_t art_cell_size = 4;
+		uint32_t max_footprint_pixels = 32;
+	};
+	struct PointAppearancePushConstant {
+		uint32_t art_cell_size = 4;
+		uint32_t mode = 0;
+		float lod_near = 4.0f;
+		float lod_far = 24.0f;
+		uint32_t screen_grid_size = 1;
+		uint32_t world_lattice_enabled = 0;
+		float world_lattice_spacing = 0.125f;
+		uint32_t anchor_flags = 1;
+	};
+	static_assert(sizeof(PointAppearancePushConstant) == 32, "Point appearance push constant must match GLSL.");
+
 	enum DebugView {
 		DEBUG_VIEW_ALBEDO,
 		DEBUG_VIEW_EDGE,
@@ -155,6 +175,7 @@ class TexelSplatPipelineRD {
 		DEBUG_VIEW_VALIDITY,
 		DEBUG_VIEW_PROBE_UV_FACE,
 		DEBUG_VIEW_FALLBACK_REASON,
+		DEBUG_VIEW_CANONICAL_MARKER,
 		DEBUG_VIEW_MAX
 	};
 
@@ -168,35 +189,80 @@ class TexelSplatPipelineRD {
 		bool copy_from_enabled = false;
 	};
 
+	struct PointCandidateResources {
+		RID color;
+		RID depth;
+		RID meta;
+		RID framebuffer;
+	};
+
+	struct PointResolveResources {
+		PointCandidateResources candidates[PROBE_COUNT];
+		// Full-resolution current-camera geometry, independent of probe texel refs.
+		ProbeLayerData native_eye;
+		RID composite_uniform_set;
+		Size2i size;
+	};
+
 	ProbeTextureData probe_textures[PROBE_TEXTURE_MAX];
 	ProbeLayerData probe_layers[PROBE_LAYER_COUNT];
 	TexelSplatProcessShaderRD process_shader;
 	TexelSplatResolveShaderRD resolve_shader;
 	TexelSplatCompositeShaderRD composite_shader;
+	TexelSplatPointShaderRD point_shader;
+	TexelSplatPointCompositeShaderRD point_composite_shader;
 	RID process_shader_version;
 	RID resolve_shader_version;
 	RID composite_shader_version;
+	RID point_shader_version;
+	RID point_composite_shader_version;
 	RID process_shader_rd;
 	RID resolve_shader_rd;
 	RID composite_shader_rd;
+	RID point_shader_rd;
+	RID point_composite_shader_rd;
 	RID process_pipeline;
 	RID resolve_pipeline;
 	PipelineCacheRD composite_pipeline;
+	PipelineCacheRD point_candidate_pipeline;
+	PipelineCacheRD point_composite_pipeline;
 	RID process_uniform_set;
+	RID point_uniform_set;
 	RID visible_refs_buffer;
 	RID splat_flags_buffer;
 	RID counter_buffer;
 	RID draw_args_buffer;
 	RID draw_state_buffer;
 	ScreenGridResources screen_grid;
+	PointResolveResources point_resolve;
 	RID prepared_composite_framebuffer;
 	RID prepared_composite_pipeline;
+	RID prepared_point_candidate_pipeline;
 	DrawState prepared_draw_state;
 	uint32_t probe_size = DEFAULT_PROBE_SIZE;
 	uint32_t texel_capacity = 0;
 	uint32_t pixel_scale = 4;
 	float splat_expansion_texels = 0.5f;
 	uint32_t transition_dither_mode = 0;
+	uint32_t point_size_pixels = 6;
+	uint32_t point_art_cell_size = 4;
+	uint32_t point_max_footprint_pixels = 32;
+	uint32_t point_appearance_mode = 0;
+	float point_lod_near = 4.0f;
+	float point_lod_far = 24.0f;
+	uint32_t point_screen_grid_size = 1;
+	bool point_world_lattice_enabled = false;
+	float point_world_lattice_spacing = 0.125f;
+	bool point_world_lattice_filter = true;
+	bool point_world_lattice_surface_cells = false;
+	bool point_world_lattice_coverage_filter = false;
+	bool point_world_lattice_crisp_filter = false;
+	bool point_surface_plane_reconstruction = false;
+	bool point_eye_appearance = false;
+	bool point_material_anchor = false;
+	bool point_screen_coverage = false;
+	bool point_native_eye = false;
+	bool native_eye_ready = false;
 	uint32_t debug_view = DEBUG_VIEW_ALBEDO;
 	int32_t debug_probe_layer = -1;
 	uint32_t reprojection_source_mode = 0;
@@ -219,14 +285,20 @@ class TexelSplatPipelineRD {
 	float reprojection_search_forward_tolerance_scale = 1.0f;
 	bool initialized = false;
 	bool composite_prepared = false;
+	bool point_splat_prepared = false;
+	bool experimental_point_splat_enabled = false;
 
 	void _load_project_settings();
 	bool _create_probe_textures();
 	bool _create_probe_framebuffers();
 	bool _create_process_resources();
 	bool _create_draw_resources();
+	bool _ensure_point_resources(const Size2i &p_viewport_size);
+	bool _create_point_resolve_resources(const Size2i &p_viewport_size, PointResolveResources &r_resources);
 	bool _create_screen_grid_resources(const Size2i &p_grid_size, ScreenGridResources &r_resources);
 	void _dispatch_resolve(RenderingDevice *p_rd);
+	void _draw_prepared_point_candidates(RenderingDevice *p_rd, RID p_candidate_pipeline, const DrawState &p_draw_state);
+	void _composite_prepared_points(RenderingDevice *p_rd, RID p_framebuffer, RID p_pipeline);
 	void _debug_log_counters(RenderingDevice *p_rd);
 	void _debug_dump_screen_grid(RenderingDevice *p_rd);
 	bool _debug_write_screen_grid_dump(RenderingDevice *p_rd, uint32_t p_debug_view);
@@ -239,6 +311,8 @@ class TexelSplatPipelineRD {
 	void _free_probe_framebuffers();
 	void _free_process_resources();
 	void _free_draw_resources();
+	void _free_point_resources();
+	void _free_point_resolve_resources(PointResolveResources &r_resources);
 	void _free_screen_grid_resources(ScreenGridResources &r_resources);
 
 public:
@@ -257,6 +331,13 @@ public:
 	bool is_initialized() const { return initialized; }
 	uint32_t get_probe_size() const { return probe_size; }
 	uint32_t get_pixel_scale() const { return pixel_scale; }
+	uint32_t get_point_size_pixels() const { return point_size_pixels; }
+	uint32_t get_point_art_cell_size() const { return point_art_cell_size; }
+	bool is_experimental_point_splat_enabled() const { return experimental_point_splat_enabled; }
+	bool is_native_eye_enabled() const { return experimental_point_splat_enabled && point_native_eye; }
+	RID get_native_eye_framebuffer() const { return point_resolve.native_eye.framebuffer; }
+	void set_native_eye_ready(bool p_ready) { native_eye_ready = p_ready; }
+	bool set_native_eye_view_projection(const Projection &p_view_projection);
 	uint32_t get_probe_count() const { return PROBE_COUNT; }
 	uint32_t get_probe_face_count() const { return PROBE_FACE_COUNT; }
 	uint32_t get_probe_layer_count() const { return PROBE_LAYER_COUNT; }

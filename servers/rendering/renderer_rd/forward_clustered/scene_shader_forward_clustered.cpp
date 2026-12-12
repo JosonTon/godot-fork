@@ -43,6 +43,7 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	code = p_code;
 	ubo_size = 0;
+	texel_material_anchor_eligible = false;
 	uniforms.clear();
 	_clear_vertex_input_mask_cache();
 
@@ -82,6 +83,8 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_world_coordinates = false;
 	uses_particle_trails = false;
 	uses_z_clip_scale = false;
+	bool texel_anchor_uses_camera_inputs = false;
+	bool texel_anchor_uses_texture_or_derivatives = false;
 
 	int depth_drawi = DEPTH_DRAW_OPAQUE;
 
@@ -140,6 +143,15 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 
 	actions.usage_flag_pointers["POINT_SIZE"] = &uses_point_size;
 	actions.usage_flag_pointers["POINT_COORD"] = &uses_point_size;
+	// The initial canonical material path is opaque procedural colour. Camera
+	// builtins, explicit depth/coverage changes, textures and derivatives need
+	// separate contracts; do not silently advertise them as stable materials.
+	for (const char *name : { "DEPTH", "FRAGCOORD", "FRONT_FACING", "VIEW", "SCREEN_UV", "LIGHT_VERTEX", "CAMERA_POSITION_WORLD", "CAMERA_DIRECTION_WORLD", "CAMERA_VISIBLE_LAYERS", "NODE_POSITION_VIEW", "VIEW_MATRIX", "INV_VIEW_MATRIX", "PROJECTION_MATRIX", "INV_PROJECTION_MATRIX", "MODELVIEW_MATRIX", "MODELVIEW_NORMAL_MATRIX", "MAIN_CAM_INV_VIEW_MATRIX", "VIEWPORT_SIZE", "IS_MULTIVIEW", "VIEW_INDEX", "EYE_OFFSET", "IN_SHADOW_PASS" }) {
+		actions.usage_flag_pointers[name] = &texel_anchor_uses_camera_inputs;
+	}
+	for (const char *name : { "texture", "textureProj", "textureLod", "textureProjLod", "textureGrad", "textureProjGrad", "texelFetch", "textureGather", "dFdx", "dFdy", "fwidth", "dFdxCoarse", "dFdyCoarse", "fwidthCoarse", "dFdxFine", "dFdyFine", "fwidthFine" }) {
+		actions.usage_flag_pointers[name] = &texel_anchor_uses_texture_or_derivatives;
+	}
 
 	actions.usage_flag_pointers["TANGENT"] = &uses_tangent;
 	actions.usage_flag_pointers["BINORMAL"] = &uses_tangent;
@@ -205,6 +217,28 @@ void SceneShaderForwardClustered::ShaderData::set_code(const String &p_code) {
 	uses_normal |= uses_bent_normal_map;
 	uses_tangent |= uses_normal_map;
 	uses_tangent |= uses_bent_normal_map;
+	texel_material_anchor_eligible = !uses_alpha && !uses_alpha_clip && !uses_alpha_antialiasing && !uses_discard &&
+			!uses_depth_prepass_alpha && !uses_screen_texture && !uses_depth_texture && !uses_normal_texture &&
+			!uses_point_size && !uses_particle_trails && !writes_modelview_or_projection && !uses_position && !uses_z_clip_scale &&
+			!texel_anchor_uses_camera_inputs && !texel_anchor_uses_texture_or_derivatives &&
+			!gen_code.texel_anchor_uses_fragment_space_inputs && gen_code.texture_uniforms.is_empty();
+	if (texel_material_anchor_eligible) {
+		gen_code.defines.push_back("#define TEXEL_MATERIAL_ANCHOR_ELIGIBLE\n");
+	}
+	if (bool(GLOBAL_GET("rendering/renderer_rd/forward_plus/texel_splatting/debug/log_counters"))) {
+		print_line("TexelMaterialAnchor shader_sha256=" + code.sha256_text() +
+				" eligible=" + String(texel_material_anchor_eligible ? "true" : "false") +
+				" textured=" + String(gen_code.texture_uniforms.is_empty() ? "false" : "true") +
+				" texture_or_derivatives=" + String(texel_anchor_uses_texture_or_derivatives ? "true" : "false") +
+				" camera_inputs=" + String(texel_anchor_uses_camera_inputs ? "true" : "false") +
+				" fragment_space=" + String(gen_code.texel_anchor_uses_fragment_space_inputs ? "true" : "false"));
+	}
+	// The scene template invokes INIT for every eligible capture invocation,
+	// including runtime-disabled anchors. SHIFT uses its guarded local anchor
+	// projection through TEXEL_ANCHOR_VALUE and must run in derivative-safe flow.
+	const String anchor_guard = "#if defined(MODE_RENDER_TEXEL_GBUFFER) && defined(TEXEL_MATERIAL_ANCHOR_ELIGIBLE)\n";
+	gen_code.code["TEXEL_ANCHOR_INIT"] = anchor_guard + gen_code.texel_anchor_init + "#endif\n";
+	gen_code.code["TEXEL_ANCHOR_SHIFT"] = anchor_guard + gen_code.texel_anchor_shift + "#endif\n";
 
 	stencil_enabled = stencil_referencei != -1;
 	stencil_flags = stencil_readi | stencil_writei | stencil_write_depth_faili;
@@ -912,6 +946,7 @@ void SceneShaderForwardClustered::init(const String p_defines) {
 		actions.instance_uniform_index_variable = "instances.data[instance_index_interp].instance_uniforms_ofs";
 
 		actions.check_multiview_samplers = true;
+		actions.texel_material_anchor_aliases = true;
 
 		compiler.initialize(actions);
 	}
